@@ -21,6 +21,8 @@
     var ratingSyncRetryAt = 0;
     var ratingSettingsTimer = 0;
     var ratingIndex = Object.create(null);
+    var seriesRatingRequests = Object.create(null);
+    var seriesRatingRetryAt = Object.create(null);
     var currentFullCard = null;
     var currentFullBody = null;
     var ratingPlugin = null;
@@ -138,6 +140,14 @@
         return /^\d+$/.test(String(id || '')) ? String(id) : '';
     }
 
+    function cardSeriesTmdbId(card) {
+        if (!card) return '';
+        var type = String(card.media_type || card.type || '').toLowerCase();
+        var id = card.show_tmdb_id || card.series_tmdb_id || card.show_id || card.series_id;
+        if (!id && type !== 'episode') id = card.tmdb_id || (card.source === 'tmdb' ? card.id : '');
+        return /^\d+$/.test(String(id || '')) ? String(id) : '';
+    }
+
     function ingestHistory(events) {
         (events || []).forEach(function (event) {
             var media = event && event.media || {};
@@ -190,13 +200,50 @@
         load(1, 1);
     }
 
+    function loadSeriesRating(card) {
+        if (!configured() || !card) return;
+        var id = cardSeriesTmdbId(card);
+        if (!id) return;
+        var key = ratingKey('series', id);
+        var entry = ratingIndex[key];
+        if (entry && entry.ratingLoaded) return;
+        if (seriesRatingRequests[key] || Date.now() < (seriesRatingRetryAt[key] || 0)) return;
+        seriesRatingRequests[key] = true;
+        request(
+            apiUrl('media/series/' + encodeURIComponent(id)),
+            'GET',
+            { 'X-Api-Key': apiKey() },
+            null,
+            function (error, data) {
+                delete seriesRatingRequests[key];
+                if (error || !data || data.error || data.detail) {
+                    seriesRatingRetryAt[key] = Date.now() + 60 * 1000;
+                    return;
+                }
+                var ratingEntry = ratingIndex[key] || {};
+                var rating = Number(data.user_rating);
+                if (data.user_rating != null && isFinite(rating) && rating > 0) ratingEntry.rating = rating;
+                else delete ratingEntry.rating;
+                ratingEntry.ratingLoaded = true;
+                ratingIndex[key] = ratingEntry;
+                refreshVisibleRatings();
+            }
+        );
+    }
+
     function ratingFor(card) {
         if (!card) return null;
+        var type = mediaType(card);
+        var id = type === 'tv' || type === 'episode' ? cardSeriesTmdbId(card) : cardTmdbId(card);
+        if ((type === 'tv' || type === 'episode') && id) {
+            var seriesEntry = ratingIndex[ratingKey('series', id)];
+            if (seriesEntry && seriesEntry.rating != null) return Number(seriesEntry.rating);
+            loadSeriesRating(card);
+            return null;
+        }
         var direct = Number(card.user_rating);
         if (isFinite(direct) && direct > 0) return direct;
-        var id = cardTmdbId(card);
         if (!id) return null;
-        var type = mediaType(card);
         var key = ratingKey(type, id, card.season_number, card.episode_number);
         var entry = ratingIndex[key];
         if (!entry && type === 'episode') entry = ratingIndex[ratingKey('episode', id, card.season_number, card.episode_number)];
@@ -332,11 +379,13 @@
         if (!card) return;
         card.user_rating = Number(rating);
         var type = mediaType(card);
-        var id = cardTmdbId(card);
+        var id = type === 'tv' || type === 'episode' ? cardSeriesTmdbId(card) : cardTmdbId(card);
+        if (type === 'tv' || type === 'episode') type = 'series';
         if (id) {
             var key = ratingKey(type, id, card.season_number, card.episode_number);
             var entry = ratingIndex[key] || {};
             entry.rating = Number(rating);
+            if (type === 'series') entry.ratingLoaded = true;
             ratingIndex[key] = entry;
         }
         refreshVisibleRatings();
@@ -378,21 +427,20 @@
             return;
         }
 
-        var tv = !!(card.name || card.original_name || card.type === 'tv' || card.type === 'series' || card.type === 'episode');
-        var hasEpisode = tv && card.season_number != null && card.episode_number != null;
-        var tmdbId = card.tmdb_id || (card.source === 'tmdb' ? card.id : '');
+        var type = mediaType(card);
+        var isSeries = type === 'tv' || type === 'episode';
+        var tmdbId = isSeries ? cardSeriesTmdbId(card) : cardTmdbId(card);
         var imdbId = card.imdb_id || (card.source === 'imdb' ? card.id : '');
         var year = parseInt((card.release_date || card.first_air_date || card.release_year || '').toString().slice(0, 4), 10);
         var payload = {
             tmdb_id: /^\d+$/.test(String(tmdbId || '')) ? String(tmdbId) : undefined,
             imdb_id: imdbId || undefined,
-            title: card.name || card.title || card.original_name || card.original_title || '',
+            title: isSeries
+                ? (card.showtitle || card.name || card.original_name || card.title || card.original_title || '')
+                : (card.title || card.name || card.original_title || card.original_name || ''),
             year: isNaN(year) ? undefined : year,
-            media_type: hasEpisode ? 'episode' : 'movie',
-            rating: rating,
-            series_name: hasEpisode ? (card.showtitle || card.name || card.title || '') : undefined,
-            season_number: hasEpisode ? Number(card.season_number) : undefined,
-            episode_number: hasEpisode ? Number(card.episode_number) : undefined
+            media_type: isSeries ? 'series' : 'movie',
+            rating: rating
         };
 
         request(
@@ -442,7 +490,7 @@
         recentScrobs[contentKey] = sentAt;
 
         var uniqueIds = {};
-        if (/^\d+$/.test(String(tmdbId || ''))) uniqueIds.tmdb = String(tmdbId);
+        if (!isSeries && /^\d+$/.test(String(tmdbId || ''))) uniqueIds.tmdb = String(tmdbId);
         if (card.imdb_id) uniqueIds.imdb = card.imdb_id;
 
         var item = {
@@ -541,6 +589,8 @@
         clearTimeout(ratingSettingsTimer);
         ratingSettingsTimer = setTimeout(function () {
             ratingIndex = Object.create(null);
+            seriesRatingRequests = Object.create(null);
+            seriesRatingRetryAt = Object.create(null);
             ratingSyncStarted = false;
             ratingSyncRetryAt = 0;
             refreshRatingIndex();
@@ -636,6 +686,7 @@
     function HistoryScreen(object) {
         var active = false;
         var totalPages = 1;
+        var seenSeries = Object.create(null);
         var catalog = Lampa.Component.get('category_full')(object);
         var scrobModule = catalog.components[catalog.components.length - 1];
         var self = this;
@@ -674,8 +725,19 @@
             return type === 'episode' || type === 'series' || type === 'tv';
         }
 
-        function filteredCards(events) {
-            return (events || []).filter(function (event) {
+        function seriesKeyForEvent(event) {
+            var media = event && event.media || {};
+            if (!isTelevision(event)) return '';
+            var id = media.show_tmdb_id || media.tmdb_id;
+            if (/^\d+$/.test(String(id || ''))) return 'id:' + String(id);
+            var title = String(media.show_title || media.title || '').trim().toLowerCase();
+            return title ? 'title:' + title : '';
+        }
+
+        function filteredCards(events, seen) {
+            seen = seen || Object.create(null);
+            var cards = [];
+            (events || []).filter(function (event) {
                 if (historyOptions.type === 'movie') return !isTelevision(event);
                 if (historyOptions.type === 'tv') return isTelevision(event);
                 return true;
@@ -683,9 +745,24 @@
                 var leftDate = new Date(left.watched_at || (left.media || {}).last_watched_at || 0).getTime() || 0;
                 var rightDate = new Date(right.watched_at || (right.media || {}).last_watched_at || 0).getTime() || 0;
                 return historyOptions.order === 'oldest' ? leftDate - rightDate : rightDate - leftDate;
-            }).map(cardFor).filter(function (card) {
-                return /^\d+$/.test(card.id);
+            }).forEach(function (event) {
+                var television = isTelevision(event);
+                if (television) {
+                    var seriesKey = seriesKeyForEvent(event);
+                    if (seriesKey && seen[seriesKey]) return;
+                    if (seriesKey) seen[seriesKey] = true;
+                }
+                var card = cardFor(event);
+                if (!/^\d+$/.test(card.id)) return;
+                if (television) {
+                    card.type = 'tv';
+                    card.media_type = 'tv';
+                    card.user_rating = undefined;
+                    card.scrob_event_title = card.name;
+                }
+                cards.push(card);
             });
+            return cards;
         }
 
         function rawPageFor(displayPage) {
@@ -706,10 +783,10 @@
             });
         }
 
-        function rowsFor(events, includeEmpty, includeFilter) {
+        function rowsFor(cards, includeEmpty, includeFilter) {
             var rows = [];
             if (includeFilter) rows.push(controlEntry('filters', 'Фильтр и сортировка', optionSummary()));
-            filteredCards(events).forEach(function (card) { rows.push(card); });
+            cards.forEach(function (card) { rows.push(card); });
             if (includeEmpty && rows.length === (includeFilter ? 1 : 0)) {
                 rows.push(controlEntry('empty', 'История Scrob пуста', 'Для выбранного фильтра совпадений нет'));
             }
@@ -730,13 +807,13 @@
                     return;
                 }
                 var events = data.results || [];
-                var cards = filteredCards(events);
+                var cards = filteredCards(events, seenSeries);
                 if (!cards.length && displayPage < totalPages) {
                     buildFirstPage(displayPage + 1);
                     return;
                 }
                 object.page = displayPage;
-                catalog.build({ results: rowsFor(events, !cards.length, true), total_pages: totalPages });
+                catalog.build({ results: rowsFor(cards, !cards.length, true), total_pages: totalPages });
             }
 
             if (firstResponse && wantedRawPage === 1) finish(firstResponse);
@@ -825,7 +902,7 @@
                         reject(data);
                         return;
                     }
-                    var cards = filteredCards(data.results || []);
+                    var cards = filteredCards(data.results || [], seenSeries);
                     if (!cards.length && displayPage < totalPages) {
                         object.page++;
                         loadNextMatching(object.page);
@@ -899,12 +976,8 @@
     }
 
     function launchRating(card) {
-        var isShow = mediaType(card) === 'tv';
-        var isEpisode = mediaType(card) === 'episode' || (card && card.type === 'tv' && card.season_number != null && card.episode_number != null);
-        if (isShow && !isEpisode) {
-            Lampa.Noty.show('Scrob принимает оценку фильма или отдельного эпизода');
-            return;
-        }
+        var type = mediaType(card);
+        var isSeries = type === 'tv' || type === 'episode';
         if (!configured()) {
             openSettings();
             return;
@@ -932,13 +1005,14 @@
                 saveRating(card, selected.rating, function (error) {
                     if (!error) {
                         updateCachedRating(card, selected.rating);
-                        if (watchedFor(card)) Lampa.Noty.show('Оценка отправлена в Scrob');
+                        if (isSeries) Lampa.Noty.show('Оценка сериала отправлена в Scrob');
+                        else if (watchedFor(card)) Lampa.Noty.show('Оценка отправлена в Scrob');
                         else {
                             markWatched(
                                 card,
                                 card.title || card.name || card.original_title || card.original_name || '',
-                                isEpisode ? Number(card.season_number) : -1,
-                                isEpisode ? Number(card.episode_number) : -1,
+                                -1,
+                                -1,
                                 function (watchedError) {
                                     if (watchedError) Lampa.Noty.show('Оценка отправлена, но просмотр не отмечен в Scrob');
                                     else Lampa.Noty.show('Оценка и просмотр отправлены в Scrob');
