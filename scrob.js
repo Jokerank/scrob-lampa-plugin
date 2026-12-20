@@ -210,7 +210,7 @@
         if (seriesRatingRequests[key] || Date.now() < (seriesRatingRetryAt[key] || 0)) return;
         seriesRatingRequests[key] = true;
         request(
-            apiUrl('media/series/' + encodeURIComponent(id)),
+            apiUrl('shows/' + encodeURIComponent(id)),
             'GET',
             { 'X-Api-Key': apiKey() },
             null,
@@ -238,6 +238,10 @@
         if ((type === 'tv' || type === 'episode') && id) {
             var seriesEntry = ratingIndex[ratingKey('series', id)];
             if (seriesEntry && seriesEntry.rating != null) return Number(seriesEntry.rating);
+            if (type === 'tv') {
+                var directSeries = Number(card.user_rating);
+                if (isFinite(directSeries) && directSeries > 0) return directSeries;
+            }
             loadSeriesRating(card);
             return null;
         }
@@ -757,7 +761,7 @@
                 if (television) {
                     card.type = 'tv';
                     card.media_type = 'tv';
-                    card.user_rating = undefined;
+                    if (String((event.media || {}).type || '').toLowerCase() === 'episode') card.user_rating = undefined;
                     card.scrob_event_title = card.name;
                 }
                 cards.push(card);
