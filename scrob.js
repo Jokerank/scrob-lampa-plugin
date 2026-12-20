@@ -205,10 +205,14 @@
 
     function watchedFor(card) {
         if (!card) return false;
-        if (card.scrob_watched_at || Number(card.user_rating) > 0) return true;
+        if (card.scrob_watched_at) return true;
         var id = cardTmdbId(card);
         if (!id) return false;
-        var entry = ratingIndex[ratingKey(mediaType(card), id, card.season_number, card.episode_number)];
+        var type = mediaType(card);
+        var entry = ratingIndex[ratingKey(type, id, card.season_number, card.episode_number)];
+        if (!entry && type !== 'episode' && card.season_number != null && card.episode_number != null) {
+            entry = ratingIndex[ratingKey('episode', id, card.season_number, card.episode_number)];
+        }
         return !!(entry && entry.watched);
     }
 
@@ -331,7 +335,39 @@
         var id = cardTmdbId(card);
         if (id) {
             var key = ratingKey(type, id, card.season_number, card.episode_number);
-            ratingIndex[key] = { rating: Number(rating), watched: true, watchedAt: Date.now() };
+            var entry = ratingIndex[key] || {};
+            entry.rating = Number(rating);
+            ratingIndex[key] = entry;
+        }
+        refreshVisibleRatings();
+    }
+
+    function updateCachedWatched(card, season, episode) {
+        if (!card) return;
+        var watchedAt = new Date().toISOString();
+        card.scrob_watched_at = watchedAt;
+        var id = cardTmdbId(card);
+        if (id) {
+            var rating = ratingFor(card);
+            var isSeries = mediaType(card) === 'tv' || mediaType(card) === 'episode';
+            var seasonNumber = Number(season);
+            var episodeNumber = Number(episode);
+
+            function setWatched(key) {
+                if (!key) return;
+                var entry = ratingIndex[key] || {};
+                entry.watched = true;
+                entry.watchedAt = watchedAt;
+                if (isFinite(Number(rating)) && Number(rating) > 0) entry.rating = Number(rating);
+                ratingIndex[key] = entry;
+            }
+
+            if (isSeries && isFinite(seasonNumber) && seasonNumber >= 0 && isFinite(episodeNumber) && episodeNumber >= 0) {
+                setWatched(ratingKey('episode', id, seasonNumber, episodeNumber));
+                setWatched(ratingKey('tv', id));
+            } else {
+                setWatched(ratingKey('movie', id));
+            }
         }
         refreshVisibleRatings();
     }
@@ -370,29 +406,46 @@
         );
     }
 
-    function markWatched(card, title, season, episode) {
-        if (!configured() || !card) return;
-        var isSeries = card.type === 'tv' || card.type === 'series' || !!card.name || !!card.original_name;
+    function markWatched(card, title, season, episode, callback, force) {
+        callback = typeof callback === 'function' ? callback : function () {};
+        if (!configured()) {
+            callback({ error: 'not_configured' });
+            return;
+        }
+        if (!card) {
+            callback({ error: 'missing_card' });
+            return;
+        }
+        var isSeries = mediaType(card) === 'tv' || mediaType(card) === 'episode' || card.type === 'series' || !!card.name || !!card.original_name;
         var seasonNumber = Number(season);
         var episodeNumber = Number(episode);
-        if (isSeries && (!isFinite(seasonNumber) || seasonNumber < 0 || !isFinite(episodeNumber) || episodeNumber < 0)) return;
+        if (isSeries && (!isFinite(seasonNumber) || seasonNumber < 0 || !isFinite(episodeNumber) || episodeNumber < 0)) {
+            callback({ error: 'episode_required' });
+            return;
+        }
 
         var tmdbId = (card.tmdb_id || (card.source === 'tmdb' ? card.id : ''));
         var watchedTitle = title || card.title || card.name || '';
         if (isSeries && !watchedTitle) watchedTitle = String(seasonNumber) + 'x' + String(episodeNumber);
-        if (!watchedTitle) return;
+        if (!watchedTitle) {
+            callback({ error: 'missing_title' });
+            return;
+        }
 
         var contentKey = String(card.tmdb_id || card.id || watchedTitle) + (isSeries ? ':' + seasonNumber + ':' + episodeNumber : '');
         var lastSent = recentScrobs[contentKey] || 0;
-        if (Date.now() - lastSent < 5 * 60 * 1000) return;
-        recentScrobs[contentKey] = Date.now();
+        if (!force && Date.now() - lastSent < 5 * 60 * 1000) {
+            callback(null, { deduplicated: true });
+            return;
+        }
+        var sentAt = Date.now();
+        recentScrobs[contentKey] = sentAt;
 
         var uniqueIds = {};
-        if (!isSeries && /^\d+$/.test(String(tmdbId || ''))) uniqueIds.tmdb = String(tmdbId);
+        if (/^\d+$/.test(String(tmdbId || ''))) uniqueIds.tmdb = String(tmdbId);
         if (card.imdb_id) uniqueIds.imdb = card.imdb_id;
 
         var item = {
-            id: 'lampa-' + Date.now() + '-' + Math.floor(Math.random() * 1000000),
             type: isSeries ? 'episode' : 'movie',
             title: watchedTitle,
             label: watchedTitle,
@@ -406,21 +459,51 @@
             item.episode = episodeNumber;
         }
 
-        var sessionId = item.id;
-        var payload = {
+        var startedPlayerState = {
+            time: { hours: 0, minutes: 0, seconds: 0 },
+            totaltime: { hours: 0, minutes: 1, seconds: 40 }
+        };
+        var completedPlayerState = {
+            time: { hours: 0, minutes: 1, seconds: 40 },
+            totaltime: { hours: 0, minutes: 1, seconds: 40 }
+        };
+        var startedPayload = { method: 'Player.OnPlay', item: item, player: startedPlayerState };
+        var completedPayload = {
             method: 'Player.OnStop',
-            session_id: sessionId,
-            position_seconds: 100,
-            total_seconds: 100,
-            params: { data: { end: true, item: item } }
+            item: item,
+            player: completedPlayerState,
+            params: { data: { end: true } }
         };
 
         request(
             apiUrl('webhooks/kodi?api_key=' + encodeURIComponent(apiKey())),
             'POST',
             { 'Content-Type': 'application/json' },
-            payload,
-            function () {}
+            startedPayload,
+            function (error, result) {
+                var startFailure = error || (result && (result.error || result.detail) ? result : null);
+                if (startFailure) {
+                    if (recentScrobs[contentKey] === sentAt) delete recentScrobs[contentKey];
+                    callback(startFailure, result);
+                    return;
+                }
+
+                request(
+                    apiUrl('webhooks/kodi?api_key=' + encodeURIComponent(apiKey())),
+                    'POST',
+                    { 'Content-Type': 'application/json' },
+                    completedPayload,
+                    function (stopError, stopResult) {
+                        var failure = stopError || (stopResult && (stopResult.error || stopResult.detail) ? stopResult : null);
+                        if (failure) {
+                            if (recentScrobs[contentKey] === sentAt) delete recentScrobs[contentKey];
+                        } else {
+                            updateCachedWatched(card, seasonNumber, episodeNumber);
+                        }
+                        callback(failure, stopResult);
+                    }
+                );
+            }
         );
     }
 
@@ -787,6 +870,34 @@
         if (ratingPlugin && card) ratingPlugin.name = ratingMenuTitle(card);
     }
 
+    function canMarkWatchedManually(card) {
+        if (!card || watchedFor(card)) return false;
+        var isSeries = mediaType(card) === 'tv' || mediaType(card) === 'episode' || card.type === 'series' || !!card.name || !!card.original_name;
+        return !isSeries || (card.season_number != null && card.episode_number != null);
+    }
+
+    function launchWatchedAction(card) {
+        if (!configured()) {
+            openSettings();
+            return;
+        }
+
+        var isSeries = mediaType(card) === 'tv' || mediaType(card) === 'episode' || card.type === 'series' || !!card.name || !!card.original_name;
+        var season = isSeries ? Number(card.season_number) : -1;
+        var episode = isSeries ? Number(card.episode_number) : -1;
+        markWatched(
+            card,
+            card.title || card.name || card.original_title || card.original_name || '',
+            season,
+            episode,
+            function (error) {
+                if (!error) Lampa.Noty.show('Просмотр отмечен в Scrob');
+                else Lampa.Noty.show('Не удалось отметить просмотр в Scrob');
+            },
+            true
+        );
+    }
+
     function launchRating(card) {
         var isShow = mediaType(card) === 'tv';
         var isEpisode = mediaType(card) === 'episode' || (card && card.type === 'tv' && card.season_number != null && card.episode_number != null);
@@ -821,7 +932,20 @@
                 saveRating(card, selected.rating, function (error) {
                     if (!error) {
                         updateCachedRating(card, selected.rating);
-                        Lampa.Noty.show('Оценка отправлена в Scrob');
+                        if (watchedFor(card)) Lampa.Noty.show('Оценка отправлена в Scrob');
+                        else {
+                            markWatched(
+                                card,
+                                card.title || card.name || card.original_title || card.original_name || '',
+                                isEpisode ? Number(card.season_number) : -1,
+                                isEpisode ? Number(card.episode_number) : -1,
+                                function (watchedError) {
+                                    if (watchedError) Lampa.Noty.show('Оценка отправлена, но просмотр не отмечен в Scrob');
+                                    else Lampa.Noty.show('Оценка и просмотр отправлены в Scrob');
+                                },
+                                true
+                            );
+                        }
                     } else Lampa.Noty.show('Не удалось отправить оценку в Scrob');
                 });
             }
@@ -865,12 +989,20 @@
                 var card = currentFullCard || fullCardFromEvent(event);
                 if (!card) return;
                 event.options = event.options || [];
-                if (event.options.some(function (option) { return option && option.scrobRatingAction; })) return;
-                event.options.push({
-                    title: ratingMenuTitle(card),
-                    scrobRatingAction: true,
-                    onSelect: function () { launchRating(card); }
-                });
+                if (!event.options.some(function (option) { return option && option.scrobRatingAction; })) {
+                    event.options.push({
+                        title: ratingMenuTitle(card),
+                        scrobRatingAction: true,
+                        onSelect: function () { launchRating(card); }
+                    });
+                }
+                if (canMarkWatchedManually(card) && !event.options.some(function (option) { return option && option.scrobWatchedAction; })) {
+                    event.options.push({
+                        title: 'Просмотрено в Scrob',
+                        scrobWatchedAction: true,
+                        onSelect: function () { launchWatchedAction(card); }
+                    });
+                }
             }
         });
     }
